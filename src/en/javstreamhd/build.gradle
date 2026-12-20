@@ -1,8 +1,0 @@
-ext {
-    extName = 'JavStream HD'
-    extClass = '.JavStreamHD'
-    extVersionCode = 1
-    isNsfw = true
-}
-
-apply from: "$rootDir/common.gradle"
