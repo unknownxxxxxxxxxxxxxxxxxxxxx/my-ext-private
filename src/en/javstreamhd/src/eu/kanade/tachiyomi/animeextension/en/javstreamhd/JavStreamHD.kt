@@ -16,11 +16,13 @@ import okhttp3.Response
 import org.jsoup.nodes.Element
 
 @Source
-class JavStreamHD : AnimeHttpSource() {
+class JavStreamHD(
+    override val lang: String,
+    override val id: Long,
+) : AnimeHttpSource() {
 
     override val name = "JavStream HD"
     override val baseUrl = "https://javstreamhd.com"
-    override val lang = "en"
     override val supportsLatest = true
 
     override fun headersBuilder(): Headers.Builder = super.headersBuilder()
