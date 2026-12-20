@@ -14,11 +14,19 @@ import keiyoushi.utils.bodyString
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Headers
+import okhttp3.OkHttpClient
 import okhttp3.Response
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.net.URI
+import java.net.URLDecoder
 import java.net.URLEncoder
+import java.util.concurrent.Executors
 
 @Source
 class JavStreamHD(
@@ -160,12 +168,20 @@ class JavStreamHD(
             .set("Origin", embedOrigin)
             .build()
 
+        // Jalankan local proxy untuk meneruskan header lengkap ke m3u8, key AES-128, dan segmen TS
+        val proxyUrl = LocalHlsProxy.buildProxyUrl(
+            httpClient = client,
+            targetUrl = m3u8Url,
+            referer = embedHost,
+            origin = embedOrigin,
+            userAgent = videoHeaders["User-Agent"].orEmpty(),
+        )
+
         listOf(
             Video(
-                url = m3u8Url,
-                quality = "LuluStream - Auto (HD)",
-                videoUrl = m3u8Url,
-                headers = videoHeaders,
+                url = proxyUrl,
+                quality = "LuluStream - Auto (HD Proxy)",
+                videoUrl = proxyUrl,
             ),
         )
     }
@@ -187,6 +203,177 @@ class JavStreamHD(
                 symtab[index]
             } else {
                 word
+            }
+        }
+    }
+
+    // =========================== Local HLS Proxy ============================
+
+    private object LocalHlsProxy {
+        private var serverSocket: ServerSocket? = null
+        private var port: Int = 0
+        private var clientRef: OkHttpClient? = null
+        private val executor = Executors.newCachedThreadPool()
+
+        @Synchronized
+        fun ensureStarted(httpClient: OkHttpClient): Int {
+            clientRef = httpClient
+            if (serverSocket != null && !serverSocket!!.isClosed) {
+                return port
+            }
+            val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+            serverSocket = server
+            port = server.localPort
+
+            Thread {
+                while (!server.isClosed) {
+                    try {
+                        val socket = server.accept()
+                        executor.execute { handleClient(socket) }
+                    } catch (_: Exception) {
+                        break
+                    }
+                }
+            }.apply {
+                isDaemon = true
+                name = "JavStreamHD-LocalProxy"
+                start()
+            }
+            return port
+        }
+
+        fun buildProxyUrl(
+            httpClient: OkHttpClient,
+            targetUrl: String,
+            referer: String,
+            origin: String,
+            userAgent: String,
+        ): String {
+            val p = ensureStarted(httpClient)
+            val encUrl = URLEncoder.encode(targetUrl, "UTF-8")
+            val encRef = URLEncoder.encode(referer, "UTF-8")
+            val encOri = URLEncoder.encode(origin, "UTF-8")
+            val encUa = URLEncoder.encode(userAgent, "UTF-8")
+            return "http://127.0.0.1:$p/proxy?url=$encUrl&ref=$encRef&ori=$encOri&ua=$encUa"
+        }
+
+        private fun handleClient(socket: Socket) {
+            socket.use { sock ->
+                try {
+                    val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
+                    val requestLine = reader.readLine() ?: return
+                    // Habiskan sisa header request dari mpv
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                    }
+
+                    val parts = requestLine.split(" ")
+                    if (parts.size < 2) return
+                    val pathWithQuery = parts[1]
+                    val query = pathWithQuery.substringAfter("?", "")
+                    val params = query.split("&").mapNotNull {
+                        val idx = it.indexOf("=")
+                        if (idx > 0) {
+                            it.substring(0, idx) to URLDecoder.decode(it.substring(idx + 1), "UTF-8")
+                        } else {
+                            null
+                        }
+                    }.toMap()
+
+                    val targetUrl = params["url"] ?: return
+                    val referer = params["ref"].orEmpty()
+                    val origin = params["ori"].orEmpty()
+                    val userAgent = params["ua"].orEmpty()
+
+                    val reqHeaders = Headers.Builder().apply {
+                        if (referer.isNotBlank()) add("Referer", referer)
+                        if (origin.isNotBlank()) add("Origin", origin)
+                        if (userAgent.isNotBlank()) add("User-Agent", userAgent)
+                    }.build()
+
+                    val httpClient = clientRef ?: return
+                    val out = sock.getOutputStream()
+
+                    httpClient.newCall(GET(targetUrl, reqHeaders)).execute().use { resp ->
+                        val contentType = resp.header("Content-Type") ?: "application/octet-stream"
+                        val isM3u8 = targetUrl.substringBefore("?").endsWith(".m3u8", ignoreCase = true) ||
+                            contentType.contains("mpegurl", ignoreCase = true)
+
+                        if (!resp.isSuccessful) {
+                            val header = "HTTP/1.1 ${resp.code} ${resp.message}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                            out.write(header.toByteArray(Charsets.UTF_8))
+                            out.flush()
+                            return
+                        }
+
+                        if (isM3u8) {
+                            val rawM3u8 = resp.body?.string().orEmpty()
+                            val rewritten = rewriteM3u8(rawM3u8, targetUrl, referer, origin, userAgent)
+                            val bytes = rewritten.toByteArray(Charsets.UTF_8)
+                            val header = buildString {
+                                append("HTTP/1.1 200 OK\r\n")
+                                append("Content-Type: application/vnd.apple.mpegurl\r\n")
+                                append("Content-Length: ${bytes.size}\r\n")
+                                append("Connection: close\r\n\r\n")
+                            }
+                            out.write(header.toByteArray(Charsets.UTF_8))
+                            out.write(bytes)
+                            out.flush()
+                        } else {
+                            val body = resp.body ?: return
+                            val contentLength = body.contentLength()
+                            val header = buildString {
+                                append("HTTP/1.1 200 OK\r\n")
+                                append("Content-Type: $contentType\r\n")
+                                if (contentLength >= 0) append("Content-Length: $contentLength\r\n")
+                                append("Connection: close\r\n\r\n")
+                            }
+                            out.write(header.toByteArray(Charsets.UTF_8))
+                            body.byteStream().use { input ->
+                                input.copyTo(out, 16 * 1024)
+                            }
+                            out.flush()
+                        }
+                    }
+                } catch (_: Exception) {
+                    // Abaikan koneksi yang ditutup lebih awal oleh player (misal saat seek)
+                }
+            }
+        }
+
+        private fun rewriteM3u8(
+            content: String,
+            baseM3u8Url: String,
+            referer: String,
+            origin: String,
+            userAgent: String,
+        ): String {
+            val baseUri = runCatching { URI(baseM3u8Url) }.getOrNull()
+            val uriRegex = Regex("""URI="([^"]+)"""")
+
+            fun toProxy(raw: String): String {
+                val resolved = runCatching {
+                    baseUri?.resolve(raw)?.toString() ?: raw
+                }.getOrDefault(raw)
+                return buildProxyUrl(clientRef!!, resolved, referer, origin, userAgent)
+            }
+
+            return content.lineSequence().joinToString("\n") { line ->
+                val trimmed = line.trim()
+                when {
+                    trimmed.isEmpty() -> line
+                    trimmed.startsWith("#") -> {
+                        if (trimmed.contains("URI=\"")) {
+                            uriRegex.replace(line) { m ->
+                                "URI=\"${toProxy(m.groupValues[1])}\""
+                            }
+                        } else {
+                            line
+                        }
+                    }
+                    else -> toProxy(trimmed)
+                }
             }
         }
     }
