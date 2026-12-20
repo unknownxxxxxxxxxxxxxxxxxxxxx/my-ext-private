@@ -363,6 +363,7 @@ class JavStreamHD(
                 val trimmed = line.trim()
                 when {
                     trimmed.isEmpty() -> line
+
                     trimmed.startsWith("#") -> {
                         if (trimmed.contains("URI=\"")) {
                             uriRegex.replace(line) { m ->
