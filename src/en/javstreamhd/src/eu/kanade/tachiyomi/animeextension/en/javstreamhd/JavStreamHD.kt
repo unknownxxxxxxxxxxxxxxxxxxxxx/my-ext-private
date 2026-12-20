@@ -18,6 +18,7 @@ import okhttp3.Headers
 import okhttp3.Response
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
+import java.net.URI
 import java.net.URLEncoder
 
 @Source
@@ -36,8 +37,6 @@ class JavStreamHD(
             "User-Agent",
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
         )
-
-    private val playlistUtils by lazy { PlaylistUtils(client, headers) }
 
     // ============================== Popular ===============================
 
@@ -136,17 +135,18 @@ class JavStreamHD(
     )
 
     override suspend fun fetchVideoList(hoster: Hoster): List<Video> = withContext(Dispatchers.IO) {
+        val embedOrigin = runCatching {
+            val uri = URI(hoster.hosterUrl)
+            "${uri.scheme}://${uri.host}"
+        }.getOrDefault(baseUrl)
+        val embedHost = "$embedOrigin/"
+
         val embedHeaders = headersBuilder()
             .set("Referer", "$baseUrl/")
+            .set("Origin", baseUrl)
             .build()
 
         val body = client.newCall(GET(hoster.hosterUrl, embedHeaders)).execute().use { it.bodyString() }
-        val embedHost = hoster.hosterUrl.substringBefore("/", missingDelimiterValue = hoster.hosterUrl).let {
-            runCatching {
-                val uri = java.net.URI(hoster.hosterUrl)
-                "${uri.scheme}://${uri.host}/"
-            }.getOrDefault("$baseUrl/")
-        }
 
         val packedRegex = Regex("""eval\(function\(p,a,c,k,e,d\).*?\.split\('\|'\)\)\)""", RegexOption.DOT_MATCHES_ALL)
         val packedScript = packedRegex.find(body)?.value ?: return@withContext emptyList()
@@ -158,10 +158,11 @@ class JavStreamHD(
 
         val videoHeaders = headersBuilder()
             .set("Referer", embedHost)
-            .set("Origin", embedHost.removeSuffix("/"))
+            .set("Origin", embedOrigin)
             .build()
 
-        playlistUtils.extractFromHls(
+        val customPlaylistUtils = PlaylistUtils(client, videoHeaders)
+        customPlaylistUtils.extractFromHls(
             playlistUrl = m3u8Url,
             referer = embedHost,
             videoHeadersGen = { _, _, _ -> videoHeaders },
