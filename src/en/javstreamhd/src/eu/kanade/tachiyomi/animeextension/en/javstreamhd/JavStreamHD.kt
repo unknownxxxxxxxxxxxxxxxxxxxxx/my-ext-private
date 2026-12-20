@@ -156,9 +156,15 @@ class JavStreamHD(
         val m3u8Regex = Regex("""file\s*:\s*["'](https?://[^"']+\.m3u8[^"']*)["']""")
         val m3u8Url = m3u8Regex.find(unpacked)?.groupValues?.get(1) ?: return@withContext emptyList()
 
+        val videoHeaders = headersBuilder()
+            .set("Referer", embedHost)
+            .set("Origin", embedHost.removeSuffix("/"))
+            .build()
+
         playlistUtils.extractFromHls(
             playlistUrl = m3u8Url,
             referer = embedHost,
+            videoHeadersGen = { _, _ -> videoHeaders },
             videoNameGen = { quality -> "LuluStream - $quality" },
         )
     }
