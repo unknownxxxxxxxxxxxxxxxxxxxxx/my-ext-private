@@ -6,7 +6,6 @@ import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
-import eu.kanade.tachiyomi.lib.playlistutils.PlaylistUtils
 import eu.kanade.tachiyomi.network.GET
 import keiyoushi.annotation.Source
 import keiyoushi.source.AniSource
@@ -161,12 +160,13 @@ class JavStreamHD(
             .set("Origin", embedOrigin)
             .build()
 
-        val customPlaylistUtils = PlaylistUtils(client, videoHeaders)
-        customPlaylistUtils.extractFromHls(
-            playlistUrl = m3u8Url,
-            referer = embedHost,
-            videoHeadersGen = { _, _, _ -> videoHeaders },
-            videoNameGen = { quality -> "LuluStream - $quality" },
+        listOf(
+            Video(
+                url = m3u8Url,
+                quality = "LuluStream - Auto (HD)",
+                videoUrl = m3u8Url,
+                headers = videoHeaders,
+            ),
         )
     }
 
