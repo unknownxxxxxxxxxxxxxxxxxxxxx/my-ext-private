@@ -2,24 +2,29 @@ package eu.kanade.tachiyomi.animeextension.en.javstreamhd
 
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
-import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.lib.playlistutils.PlaylistUtils
 import eu.kanade.tachiyomi.network.GET
-import eu.kanade.tachiyomi.util.asJsoup
 import keiyoushi.annotation.Source
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
+import keiyoushi.utils.bodyString
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import okhttp3.Headers
-import okhttp3.Request
 import okhttp3.Response
+import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
+import java.net.URLEncoder
 
 @Source
 class JavStreamHD(
     override val lang: String,
     override val id: Long,
-) : AnimeHttpSource() {
+) : AniSource() {
 
     override val name = "JavStream HD"
     override val baseUrl = "https://javstreamhd.com"
@@ -34,13 +39,31 @@ class JavStreamHD(
 
     private val playlistUtils by lazy { PlaylistUtils(client, headers) }
 
-    override fun popularAnimeRequest(page: Int): Request {
+    // ============================== Popular ===============================
+
+    override suspend fun getPopularAnime(page: Int): AnimesPage = withContext(Dispatchers.IO) {
         val url = if (page == 1) "$baseUrl/" else "$baseUrl/page/$page/"
-        return GET(url, headers)
+        client.newCall(GET(url, headers)).execute().use { parseVideoList(it) }
     }
 
-    override fun popularAnimeParse(response: Response): AnimesPage {
-        val document = response.asJsoup()
+    // =============================== Latest ===============================
+
+    override suspend fun getLatestUpdates(page: Int): AnimesPage = getPopularAnime(page)
+
+    // =============================== Search ===============================
+
+    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage = withContext(Dispatchers.IO) {
+        val url = if (query.isNotBlank()) {
+            "$baseUrl/?q=${URLEncoder.encode(query, "UTF-8")}"
+        } else {
+            if (page == 1) "$baseUrl/" else "$baseUrl/page/$page/"
+        }
+        client.newCall(GET(url, headers)).execute().use { parseVideoList(it) }
+    }
+
+    private fun parseVideoList(response: Response): AnimesPage {
+        val html = response.bodyString()
+        val document = Jsoup.parse(html, baseUrl)
         val cards = document.select("article.video-card")
 
         val animeList = cards.mapNotNull { card -> parseVideoCard(card) }
@@ -48,20 +71,6 @@ class JavStreamHD(
 
         return AnimesPage(animeList, hasNextPage)
     }
-
-    override fun latestUpdatesRequest(page: Int): Request = popularAnimeRequest(page)
-    override fun latestUpdatesParse(response: Response): AnimesPage = popularAnimeParse(response)
-
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
-        val url = if (query.isNotBlank()) {
-            "$baseUrl/?q=${java.net.URLEncoder.encode(query, "UTF-8")}"
-        } else {
-            if (page == 1) "$baseUrl/" else "$baseUrl/page/$page/"
-        }
-        return GET(url, headers)
-    }
-
-    override fun searchAnimeParse(response: Response): AnimesPage = popularAnimeParse(response)
 
     private fun parseVideoCard(card: Element): SAnime? {
         val code = card.attr("data-code").ifBlank { card.selectFirst("h2")?.text() } ?: return null
@@ -91,51 +100,70 @@ class JavStreamHD(
         }
     }
 
-    override fun animeDetailsRequest(anime: SAnime): Request = GET("$baseUrl/", headers)
-    override fun animeDetailsParse(response: Response): SAnime = throw UnsupportedOperationException()
+    // =========================== Details & Episodes ============================
 
-    override fun episodeListRequest(anime: SAnime): Request = GET(anime.url, headers)
-
-    override fun episodeListParse(response: Response): List<SEpisode> {
-        val embedUrl = response.request.url.toString()
-        val episode = SEpisode.create().apply {
-            name = "Full Video (HD)"
-            url = embedUrl
-            episode_number = 1f
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate = withContext(Dispatchers.IO) {
+        val episodeList = if (fetchEpisodes) {
+            listOf(
+                SEpisode.create().apply {
+                    name = "Full Video (HD)"
+                    url = anime.url
+                    episode_number = 1f
+                },
+            )
+        } else {
+            episodes
         }
-        return listOf(episode)
+
+        SAnimeUpdate(
+            anime = anime,
+            episodes = episodeList,
+        )
     }
 
-    override fun videoListRequest(episode: SEpisode): Request {
+    // ============================ Hoster & Video =============================
+
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> = listOf(
+        Hoster(
+            hosterName = "LuluStream",
+            hosterUrl = episode.url,
+        ),
+    )
+
+    override suspend fun fetchVideoList(hoster: Hoster): List<Video> = withContext(Dispatchers.IO) {
         val embedHeaders = headersBuilder()
             .set("Referer", "$baseUrl/")
             .build()
-        return GET(episode.url, embedHeaders)
-    }
 
-    override fun videoListParse(response: Response): List<Video> {
-        val body = response.body.string()
-        val embedHost = response.request.url.let { "${it.scheme}://${it.host}/" }
+        val body = client.newCall(GET(hoster.hosterUrl, embedHeaders)).execute().use { it.bodyString() }
+        val embedHost = hoster.hosterUrl.substringBefore("/", missingDelimiterValue = hoster.hosterUrl).let {
+            runCatching {
+                val uri = java.net.URI(hoster.hosterUrl)
+                "${uri.scheme}://${uri.host}/"
+            }.getOrDefault("$baseUrl/")
+        }
 
         val packedRegex = Regex("""eval\(function\(p,a,c,k,e,d\).*?\.split\('\|'\)\)\)""", RegexOption.DOT_MATCHES_ALL)
-        val packedScript = packedRegex.find(body)?.value ?: return emptyList()
+        val packedScript = packedRegex.find(body)?.value ?: return@withContext emptyList()
 
-        val unpacked = unpackJs(packedScript) ?: return emptyList()
+        val unpacked = unpackJs(packedScript) ?: return@withContext emptyList()
 
         val m3u8Regex = Regex("""file\s*:\s*["'](https?://[^"']+\.m3u8[^"']*)["']""")
-        val m3u8Url = m3u8Regex.find(unpacked)?.groupValues?.get(1) ?: return emptyList()
+        val m3u8Url = m3u8Regex.find(unpacked)?.groupValues?.get(1) ?: return@withContext emptyList()
 
-        val videoHeaders = headersBuilder()
-            .set("Referer", embedHost)
-            .build()
-
-        return playlistUtils.extractFromHls(
+        playlistUtils.extractFromHls(
             playlistUrl = m3u8Url,
             referer = embedHost,
-            videoHeadersGen = { _, _ -> videoHeaders },
             videoNameGen = { quality -> "LuluStream - $quality" },
         )
     }
+
+    // ============================= Utilities ==============================
 
     private fun unpackJs(packed: String): String? {
         val match = Regex("""\}\('(.*)',\s*(\d+),\s*(\d+),\s*'([^']*)'\.split\('\|'\)""").find(packed)
