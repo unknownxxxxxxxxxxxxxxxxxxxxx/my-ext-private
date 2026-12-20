@@ -164,7 +164,7 @@ class JavStreamHD(
         playlistUtils.extractFromHls(
             playlistUrl = m3u8Url,
             referer = embedHost,
-            videoHeadersGen = { _, _ -> videoHeaders },
+            videoHeadersGen = { _, _, _ -> videoHeaders },
             videoNameGen = { quality -> "LuluStream - $quality" },
         )
     }
