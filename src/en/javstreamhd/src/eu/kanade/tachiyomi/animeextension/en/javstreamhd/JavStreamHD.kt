@@ -26,9 +26,10 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URI
-import java.net.URLDecoder
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 @Source
 class JavStreamHD(
@@ -40,12 +41,12 @@ class JavStreamHD(
     override val baseUrl = "https://javstreamhd.com"
     override val supportsLatest = true
 
+    private val defaultUserAgent =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+
     override fun headersBuilder(): Headers.Builder = super.headersBuilder()
         .add("Referer", "$baseUrl/")
-        .add(
-            "User-Agent",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
-        )
+        .add("User-Agent", defaultUserAgent)
 
     // ============================== Popular ===============================
 
@@ -167,17 +168,17 @@ class JavStreamHD(
         val m3u8Regex = Regex("""file\s*:\s*["'](https?://[^"']+\.m3u8[^"']*)["']""")
         val m3u8Url = m3u8Regex.find(unpacked)?.groupValues?.get(1) ?: return@withContext emptyList()
 
-        val proxyUrl = LocalHlsProxy.buildProxyUrl(
+        val proxyUrl = LocalHlsProxy.register(
             targetUrl = m3u8Url,
             referer = embedHost,
             origin = embedOrigin,
-            userAgent = headers["User-Agent"].orEmpty(),
+            userAgent = defaultUserAgent,
         )
 
         listOf(
             Video(
                 url = proxyUrl,
-                quality = "LuluStream - Auto (HD Proxy)",
+                quality = "LuluStream - Auto (HD Proxy v2)",
                 videoUrl = proxyUrl,
             ),
         )
@@ -207,8 +208,17 @@ class JavStreamHD(
     // =========================== Local HLS Proxy ============================
 
     private object LocalHlsProxy {
+        private data class Entry(
+            val url: String,
+            val referer: String,
+            val origin: String,
+            val userAgent: String,
+        )
+
         private var serverSocket: ServerSocket? = null
         private var port: Int = 0
+        private val counter = AtomicLong(1L)
+        private val entries = ConcurrentHashMap<String, Entry>()
         private val proxyClient = OkHttpClient.Builder()
             .protocols(listOf(Protocol.HTTP_1_1))
             .followRedirects(true)
@@ -217,7 +227,7 @@ class JavStreamHD(
         private val executor = Executors.newCachedThreadPool()
 
         @Synchronized
-        fun ensureStarted(): Int {
+        private fun ensureStarted(): Int {
             if (serverSocket != null && !serverSocket!!.isClosed) {
                 return port
             }
@@ -242,25 +252,28 @@ class JavStreamHD(
             return port
         }
 
-        fun buildProxyUrl(
+        fun register(
             targetUrl: String,
             referer: String,
             origin: String,
             userAgent: String,
         ): String {
             val p = ensureStarted()
+            val id = counter.getAndIncrement().toString()
+            entries[id] = Entry(
+                url = targetUrl,
+                referer = referer,
+                origin = origin,
+                userAgent = userAgent,
+            )
             val cleanPath = targetUrl.substringBefore("?").lowercase()
-            val suffix = when {
-                cleanPath.endsWith(".m3u8") -> "playlist.m3u8"
-                cleanPath.endsWith(".key") -> "encryption.key"
-                cleanPath.endsWith(".ts") -> "segment.ts"
-                else -> "proxy"
+            val ext = when {
+                cleanPath.endsWith(".m3u8") -> "m3u8"
+                cleanPath.endsWith(".key") -> "key"
+                cleanPath.endsWith(".ts") -> "ts"
+                else -> "bin"
             }
-            val encUrl = URLEncoder.encode(targetUrl, "UTF-8")
-            val encRef = URLEncoder.encode(referer, "UTF-8")
-            val encOri = URLEncoder.encode(origin, "UTF-8")
-            val encUa = URLEncoder.encode(userAgent, "UTF-8")
-            return "http://127.0.0.1:$p/$suffix?url=$encUrl&ref=$encRef&ori=$encOri&ua=$encUa"
+            return "http://127.0.0.1:$p/$id.$ext"
         }
 
         private fun handleClient(socket: Socket) {
@@ -276,33 +289,19 @@ class JavStreamHD(
                     val parts = requestLine.split(" ")
                     if (parts.size < 2) return
                     val method = parts[0].uppercase()
-                    val pathWithQuery = parts[1]
-                    val query = pathWithQuery.substringAfter("?", "")
-                    val params = query.split("&").mapNotNull {
-                        val idx = it.indexOf("=")
-                        if (idx > 0) {
-                            it.substring(0, idx) to URLDecoder.decode(it.substring(idx + 1), "UTF-8")
-                        } else {
-                            null
-                        }
-                    }.toMap()
-
-                    val targetUrl = params["url"] ?: return
-                    val referer = params["ref"].orEmpty().ifBlank { "https://luplaylu.com/" }
-                    val origin = params["ori"].orEmpty().ifBlank { "https://luplaylu.com" }
-                    val userAgent = params["ua"].orEmpty().ifBlank {
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
-                    }
+                    val path = parts[1].substringBefore("?").trimStart('/')
+                    val id = path.substringBefore(".")
+                    val entry = entries[id] ?: return
 
                     val reqHeaders = Headers.Builder()
-                        .add("Referer", referer)
-                        .add("Origin", origin)
-                        .add("User-Agent", userAgent)
+                        .add("Referer", entry.referer)
+                        .add("Origin", entry.origin)
+                        .add("User-Agent", entry.userAgent)
                         .add("Accept", "*/*")
                         .build()
 
                     val request = Request.Builder()
-                        .url(targetUrl)
+                        .url(entry.url)
                         .headers(reqHeaders)
                         .build()
 
@@ -310,7 +309,7 @@ class JavStreamHD(
 
                     proxyClient.newCall(request).execute().use { resp ->
                         val contentType = resp.header("Content-Type") ?: "application/octet-stream"
-                        val isM3u8 = targetUrl.substringBefore("?").endsWith(".m3u8", ignoreCase = true) ||
+                        val isM3u8 = entry.url.substringBefore("?").endsWith(".m3u8", ignoreCase = true) ||
                             contentType.contains("mpegurl", ignoreCase = true)
 
                         if (!resp.isSuccessful) {
@@ -322,7 +321,7 @@ class JavStreamHD(
 
                         if (isM3u8) {
                             val rawM3u8 = resp.body?.string().orEmpty()
-                            val rewritten = rewriteM3u8(rawM3u8, targetUrl, referer, origin, userAgent)
+                            val rewritten = rewriteM3u8(rawM3u8, entry)
                             val bytes = rewritten.toByteArray(Charsets.UTF_8)
                             val header = buildString {
                                 append("HTTP/1.1 200 OK\r\n")
@@ -354,26 +353,23 @@ class JavStreamHD(
                         }
                     }
                 } catch (_: Exception) {
-                    // Abaikan koneksi yang ditutup lebih awal oleh player (misal saat seek)
+                    // Abaikan koneksi yang ditutup lebih awal oleh player
                 }
             }
         }
 
         private fun rewriteM3u8(
             content: String,
-            baseM3u8Url: String,
-            referer: String,
-            origin: String,
-            userAgent: String,
+            parent: Entry,
         ): String {
-            val baseUri = runCatching { URI(baseM3u8Url) }.getOrNull()
+            val baseUri = runCatching { URI(parent.url) }.getOrNull()
             val uriRegex = Regex("""URI="([^"]+)"""")
 
             fun toProxy(raw: String): String {
                 val resolved = runCatching {
                     baseUri?.resolve(raw)?.toString() ?: raw
                 }.getOrDefault(raw)
-                return buildProxyUrl(resolved, referer, origin, userAgent)
+                return register(resolved, parent.referer, parent.origin, parent.userAgent)
             }
 
             return content.lineSequence().joinToString("\n") { line ->
