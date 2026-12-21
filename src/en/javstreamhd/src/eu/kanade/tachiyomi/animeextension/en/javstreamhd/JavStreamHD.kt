@@ -145,7 +145,7 @@ class JavStreamHD(
         val embedOrigin = runCatching {
             val uri = URI(hoster.hosterUrl)
             "${uri.scheme}://${uri.host}"
-        }.getOrDefault(baseUrl)
+        }.getOrDefault("https://luplaylu.com")
         val embedHost = "$embedOrigin/"
 
         val embedHeaders = headersBuilder()
@@ -163,18 +163,11 @@ class JavStreamHD(
         val m3u8Regex = Regex("""file\s*:\s*["'](https?://[^"']+\.m3u8[^"']*)["']""")
         val m3u8Url = m3u8Regex.find(unpacked)?.groupValues?.get(1) ?: return@withContext emptyList()
 
-        val videoHeaders = headersBuilder()
-            .set("Referer", embedHost)
-            .set("Origin", embedOrigin)
-            .build()
-
-        // Jalankan local proxy untuk meneruskan header lengkap ke m3u8, key AES-128, dan segmen TS
         val proxyUrl = LocalHlsProxy.buildProxyUrl(
-            httpClient = client,
             targetUrl = m3u8Url,
             referer = embedHost,
             origin = embedOrigin,
-            userAgent = videoHeaders["User-Agent"].orEmpty(),
+            userAgent = headers["User-Agent"].orEmpty(),
         )
 
         listOf(
@@ -212,12 +205,14 @@ class JavStreamHD(
     private object LocalHlsProxy {
         private var serverSocket: ServerSocket? = null
         private var port: Int = 0
-        private var clientRef: OkHttpClient? = null
+        private val proxyClient = OkHttpClient.Builder()
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
         private val executor = Executors.newCachedThreadPool()
 
         @Synchronized
-        fun ensureStarted(httpClient: OkHttpClient): Int {
-            clientRef = httpClient
+        fun ensureStarted(): Int {
             if (serverSocket != null && !serverSocket!!.isClosed) {
                 return port
             }
@@ -243,18 +238,24 @@ class JavStreamHD(
         }
 
         fun buildProxyUrl(
-            httpClient: OkHttpClient,
             targetUrl: String,
             referer: String,
             origin: String,
             userAgent: String,
         ): String {
-            val p = ensureStarted(httpClient)
+            val p = ensureStarted()
+            val cleanPath = targetUrl.substringBefore("?").lowercase()
+            val suffix = when {
+                cleanPath.endsWith(".m3u8") -> "playlist.m3u8"
+                cleanPath.endsWith(".key") -> "encryption.key"
+                cleanPath.endsWith(".ts") -> "segment.ts"
+                else -> "proxy"
+            }
             val encUrl = URLEncoder.encode(targetUrl, "UTF-8")
             val encRef = URLEncoder.encode(referer, "UTF-8")
             val encOri = URLEncoder.encode(origin, "UTF-8")
             val encUa = URLEncoder.encode(userAgent, "UTF-8")
-            return "http://127.0.0.1:$p/proxy?url=$encUrl&ref=$encRef&ori=$encOri&ua=$encUa"
+            return "http://127.0.0.1:$p/$suffix?url=$encUrl&ref=$encRef&ori=$encOri&ua=$encUa"
         }
 
         private fun handleClient(socket: Socket) {
@@ -262,7 +263,6 @@ class JavStreamHD(
                 try {
                     val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
                     val requestLine = reader.readLine() ?: return
-                    // Habiskan sisa header request dari mpv
                     while (true) {
                         val line = reader.readLine() ?: break
                         if (line.isEmpty()) break
@@ -270,6 +270,7 @@ class JavStreamHD(
 
                     val parts = requestLine.split(" ")
                     if (parts.size < 2) return
+                    val method = parts[0].uppercase()
                     val pathWithQuery = parts[1]
                     val query = pathWithQuery.substringAfter("?", "")
                     val params = query.split("&").mapNotNull {
@@ -282,20 +283,22 @@ class JavStreamHD(
                     }.toMap()
 
                     val targetUrl = params["url"] ?: return
-                    val referer = params["ref"].orEmpty()
-                    val origin = params["ori"].orEmpty()
-                    val userAgent = params["ua"].orEmpty()
+                    val referer = params["ref"].orEmpty().ifBlank { "https://luplaylu.com/" }
+                    val origin = params["ori"].orEmpty().ifBlank { "https://luplaylu.com" }
+                    val userAgent = params["ua"].orEmpty().ifBlank {
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+                    }
 
-                    val reqHeaders = Headers.Builder().apply {
-                        if (referer.isNotBlank()) add("Referer", referer)
-                        if (origin.isNotBlank()) add("Origin", origin)
-                        if (userAgent.isNotBlank()) add("User-Agent", userAgent)
-                    }.build()
+                    val reqHeaders = Headers.Builder()
+                        .add("Referer", referer)
+                        .add("Origin", origin)
+                        .add("User-Agent", userAgent)
+                        .add("Accept", "*/*")
+                        .build()
 
-                    val httpClient = clientRef ?: return
                     val out = sock.getOutputStream()
 
-                    httpClient.newCall(GET(targetUrl, reqHeaders)).execute().use { resp ->
+                    proxyClient.newCall(GET(targetUrl, reqHeaders)).execute().use { resp ->
                         val contentType = resp.header("Content-Type") ?: "application/octet-stream"
                         val isM3u8 = targetUrl.substringBefore("?").endsWith(".m3u8", ignoreCase = true) ||
                             contentType.contains("mpegurl", ignoreCase = true)
@@ -318,7 +321,9 @@ class JavStreamHD(
                                 append("Connection: close\r\n\r\n")
                             }
                             out.write(header.toByteArray(Charsets.UTF_8))
-                            out.write(bytes)
+                            if (method != "HEAD") {
+                                out.write(bytes)
+                            }
                             out.flush()
                         } else {
                             val body = resp.body ?: return
@@ -330,8 +335,10 @@ class JavStreamHD(
                                 append("Connection: close\r\n\r\n")
                             }
                             out.write(header.toByteArray(Charsets.UTF_8))
-                            body.byteStream().use { input ->
-                                input.copyTo(out, 16 * 1024)
+                            if (method != "HEAD") {
+                                body.byteStream().use { input ->
+                                    input.copyTo(out, 16 * 1024)
+                                }
                             }
                             out.flush()
                         }
@@ -356,7 +363,7 @@ class JavStreamHD(
                 val resolved = runCatching {
                     baseUri?.resolve(raw)?.toString() ?: raw
                 }.getOrDefault(raw)
-                return buildProxyUrl(clientRef!!, resolved, referer, origin, userAgent)
+                return buildProxyUrl(resolved, referer, origin, userAgent)
             }
 
             return content.lineSequence().joinToString("\n") { line ->
