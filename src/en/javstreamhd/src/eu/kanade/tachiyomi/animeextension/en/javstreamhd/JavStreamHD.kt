@@ -15,6 +15,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Headers
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
 import okhttp3.Response
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
@@ -142,18 +144,20 @@ class JavStreamHD(
     )
 
     override suspend fun fetchVideoList(hoster: Hoster): List<Video> = withContext(Dispatchers.IO) {
-        val embedOrigin = runCatching {
-            val uri = URI(hoster.hosterUrl)
-            "${uri.scheme}://${uri.host}"
-        }.getOrDefault("https://luplaylu.com")
-        val embedHost = "$embedOrigin/"
-
         val embedHeaders = headersBuilder()
             .set("Referer", "$baseUrl/")
             .set("Origin", baseUrl)
             .build()
 
-        val body = client.newCall(GET(hoster.hosterUrl, embedHeaders)).execute().use { it.bodyString() }
+        val (finalEmbedUrl, body) = client.newCall(GET(hoster.hosterUrl, embedHeaders)).execute().use { resp ->
+            resp.request.url.toString() to resp.bodyString()
+        }
+
+        val embedOrigin = runCatching {
+            val uri = URI(finalEmbedUrl)
+            "${uri.scheme}://${uri.host}"
+        }.getOrDefault("https://luplaylu.com")
+        val embedHost = "$embedOrigin/"
 
         val packedRegex = Regex("""eval\(function\(p,a,c,k,e,d\).*?\.split\('\|'\)\)\)""", RegexOption.DOT_MATCHES_ALL)
         val packedScript = packedRegex.find(body)?.value ?: return@withContext emptyList()
@@ -206,6 +210,7 @@ class JavStreamHD(
         private var serverSocket: ServerSocket? = null
         private var port: Int = 0
         private val proxyClient = OkHttpClient.Builder()
+            .protocols(listOf(Protocol.HTTP_1_1))
             .followRedirects(true)
             .followSslRedirects(true)
             .build()
@@ -296,9 +301,14 @@ class JavStreamHD(
                         .add("Accept", "*/*")
                         .build()
 
+                    val request = Request.Builder()
+                        .url(targetUrl)
+                        .headers(reqHeaders)
+                        .build()
+
                     val out = sock.getOutputStream()
 
-                    proxyClient.newCall(GET(targetUrl, reqHeaders)).execute().use { resp ->
+                    proxyClient.newCall(request).execute().use { resp ->
                         val contentType = resp.header("Content-Type") ?: "application/octet-stream"
                         val isM3u8 = targetUrl.substringBefore("?").endsWith(".m3u8", ignoreCase = true) ||
                             contentType.contains("mpegurl", ignoreCase = true)
