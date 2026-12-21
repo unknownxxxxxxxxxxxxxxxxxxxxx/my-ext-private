@@ -22,7 +22,7 @@ jobs:
         run: ./gradlew :src:en:javstreamhd:assembleDebug
 
       - name: Upload APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: javstreamhd-apk
           path: src/en/javstreamhd/build/outputs/apk/debug/*.apk
