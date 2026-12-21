@@ -208,13 +208,12 @@ jobs:
 
       - name: Upload APKs (${{ matrix.chunk.number }})
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: github.repository == 'salmanbappi/sb-extensions-source'
         with:
           name: "individual-apks-${{ matrix.chunk.number }}"
           path: |
             src/**/build/outputs/apk/**/*.apk
             src/**/build/keiyoushi-source-info.json
-          retention-days: 1
+          retention-days: 7
           compression-level: 0
 
       - name: Clean up CI files
